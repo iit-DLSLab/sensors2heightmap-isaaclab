@@ -360,10 +360,13 @@ def compute_reconstruction_losses(
     }
 
 def message_steps(chunks: list[dict]) -> Tensor:
-    """(steps, envs), True where a new LiDAR message arrived: the age channel of the grid drops."""
+    """(steps, envs), True where a new LiDAR message arrived: the age channel of a grid drops."""
     age_channel = chunks[0]["metadata"]["lidar_grid"]["channels"].index("age")
-    age = torch.cat([chunk["lidar_grid"][:, :, age_channel, 0, 0].float() for chunk in chunks])
-    return torch.cat((torch.zeros(1, age.shape[1], dtype=torch.bool), age[1:] < age[:-1] - 1e-3))
+    age = torch.cat([chunk["lidar_grid"][..., age_channel, 0, 0].float() for chunk in chunks])
+    drops = age[1:] < age[:-1] - 1e-3
+    if drops.dim() == 3:
+        drops = drops.any(dim=-1)
+    return torch.cat((torch.zeros(1, age.shape[1], dtype=torch.bool), drops))
 
 
 class SequenceTerrainReconstructionDataset(Dataset):
@@ -375,12 +378,13 @@ class SequenceTerrainReconstructionDataset(Dataset):
     the odometry from the proprioception (sensors/odometry.py)."""
 
     def __init__(self, dataset_path: str | Sequence[str], segment_length: int = 1, on_message: bool = False,
-                 window: int = 1, window_mode: str = "aligned"):
+                 window: int = 1, window_mode: str = "aligned", lidar_fusion: str = "stacked"):
         super().__init__()
         directories = [dataset_path] if isinstance(dataset_path, (str, Path)) else list(dataset_path)
         self.segment_length = segment_length
         self.on_message = on_message
         self.window, self.window_mode = window, window_mode
+        self.lidar_fusion = lidar_fusion
         self.proprio_noise = None  # aligned windows: the noise goes on the readings here, the odometry needs it
         if window > 1 and not on_message:
             raise ValueError("A window of LiDAR messages needs on_message.")
@@ -393,10 +397,15 @@ class SequenceTerrainReconstructionDataset(Dataset):
                 raise FileNotFoundError(f"No chunk_*.pt files in {directory}")
             chunks = [torch.load(path, map_location="cpu", mmap=True, weights_only=True) for path in paths]
             frame_key = FRAME_KEYS[chunks[0]["metadata"].get("sensor", "depth")]
+            sensor_names = chunks[0]["metadata"].get("sensors")
             if run == 0:
-                self.frame_key = frame_key
+                self.frame_key, self.sensor_names = frame_key, sensor_names
             elif frame_key != self.frame_key:
                 raise ValueError(f"{directory} has {frame_key}, the first run {self.frame_key}: one sensor per dataset.")
+            elif sensor_names != self.sensor_names:
+                raise ValueError(f"{directory} has the LiDARs {sensor_names}, the first run {self.sensor_names}.")
+            if sensor_names and window > 1:
+                raise ValueError(f"{directory} has several LiDARs: they take a window of one message.")
             required_keys = {frame_key, "proprio", "heightmaps", "dones"}
             for path, chunk in zip(paths, chunks):
                 missing_keys = required_keys.difference(chunk)
@@ -447,6 +456,9 @@ class SequenceTerrainReconstructionDataset(Dataset):
             "step_on_message": on_message,
             "lidar_window": {"messages": window, "mode": window_mode},
         }
+        if self.sensor_names:
+            self.metadata["lidar_fusion"] = lidar_fusion
+            self.sensor_grid = metadata["lidar_grid"]
         if window > 1:
             self.grid, self.step_dt = metadata["lidar_grid"], metadata["step_dt"]
             self.history = metadata["proprio_history"]
@@ -474,6 +486,9 @@ class SequenceTerrainReconstructionDataset(Dataset):
         chunk = bisect.bisect_right(starts, step) - 1
         return chunks[chunk][name][step - starts[chunk]]
 
+    def sensor_input(self, frames: Tensor) -> Tensor:
+        return lidar_grid.sensors_input(frames, self.lidar_fusion, self.sensor_grid) if self.sensor_names else frames
+
     def __len__(self) -> int:
         return self.index.shape[0]
 
@@ -483,12 +498,14 @@ class SequenceTerrainReconstructionDataset(Dataset):
         names = (self.frame_key, "proprio", "heightmaps")
         if not self.on_message:
             stop = first + self.segment_length
-            return (*(self._rows(run, name, first, stop, env).float() for name in names), torch.arange(self.segment_length))
+            frames, proprio, heightmaps = (self._rows(run, name, first, stop, env).float() for name in names)
+            return self.sensor_input(frames), proprio, heightmaps, torch.arange(self.segment_length)
         if self.window == 1:
             steps = self.runs[run]["message_steps"][env][first:first + self.segment_length]
             offsets = steps - steps[0]
             span = (int(steps[0]), int(steps[-1]) + 1)
-            return (*(self._rows(run, name, *span, env)[offsets].float() for name in names), offsets)
+            frames, proprio, heightmaps = (self._rows(run, name, *span, env)[offsets].float() for name in names)
+            return self.sensor_input(frames), proprio, heightmaps, offsets
 
         steps = self.runs[run]["message_steps"][env][first:first + self.segment_length + self.window - 1]
         segment = steps[self.window - 1:]
@@ -747,6 +764,7 @@ def run_terrain_reconstruction(
     step_on_message: bool = False,
     lidar_window: int = 1,
     lidar_window_mode: str = "aligned",
+    lidar_fusion: str = "stacked",
     bag_eval: Sequence[str] | None = None,
     relief_weight: float = 1.0,
     relief_threshold: float = 0.04,
@@ -765,7 +783,7 @@ def run_terrain_reconstruction(
     if device is None:
         device = "cuda" if torch.cuda.is_available() else "cpu"
     dataset = SequenceTerrainReconstructionDataset([str(p) for p in dataset_paths], segment_length, step_on_message,
-                                                   lidar_window, lidar_window_mode)
+                                                   lidar_window, lidar_window_mode, lidar_fusion)
     window_record = {"messages": lidar_window, "mode": lidar_window_mode}
     is_valid = dataset.env_ids % 5 == 4
     train_ids, valid_ids = (~is_valid).nonzero().flatten(), is_valid.nonzero().flatten()
@@ -905,7 +923,8 @@ def run_terrain_reconstruction(
     test_metrics = {}
     if test_dataset_path:
         test_dataset = SequenceTerrainReconstructionDataset(test_dataset_path, on_message=step_on_message,
-                                                            window=lidar_window, window_mode=lidar_window_mode)
+                                                            window=lidar_window, window_mode=lidar_window_mode,
+                                                            lidar_fusion=lidar_fusion)
         test_metrics = _evaluate_refiner_breakdown(
             model, lambda: _predict_rollouts(model, test_dataset, device, target_normalization, TEST_WARMUP_STEPS)
         )
@@ -956,11 +975,15 @@ def run_terrain_reconstruction(
     bag_metrics = {}
     from deploy.terrain_reconstructor import export
 
-    try:
-        export(str(output_path), str(output_path.with_suffix(".ts")))
-    except Exception as error:  # noqa: BLE001
-        print(f"[ERROR] Export failed: {error!r}")
+    if dataset.sensor_names:
+        print(f"[INFO] No export: the runtime takes one LiDAR, the data has {', '.join(dataset.sensor_names)}.")
         bag_eval = None
+    else:
+        try:
+            export(str(output_path), str(output_path.with_suffix(".ts")))
+        except Exception as error:  # noqa: BLE001
+            print(f"[ERROR] Export failed: {error!r}")
+            bag_eval = None
     if bag_eval:
         from tested.bag_offset import evaluate, print_metrics
 
@@ -1135,6 +1158,7 @@ def _predict_rollouts(
                 ids = stepping.nonzero().flatten().to(device)
                 if len(ids):
                     sensor = dataset.step_rows(run, dataset.frame_key, step).to(device)[ids].float()
+                    sensor = dataset.sensor_input(sensor)
                     if window > 1:
                         shifted = lambda buffer, new: torch.cat((buffer[ids, 1:], new[:, None]), dim=1)  # noqa: E731
                         grids[ids] = shifted(grids, sensor)
@@ -1274,6 +1298,10 @@ def _parse_args() -> argparse.Namespace:
         "merged into one grid; stacked: the grids as they are, one after the other, the network aligns them.",
     )
     parser.add_argument(
+        "--lidar_fusion", choices=("stacked", "merged"), default="stacked",
+        help="Data of several LiDARs: stacked: their grids one after the other on the channels; merged: one grid.",
+    )
+    parser.add_argument(
         "--reinit_fusion",
         action="store_true",
         help="With --init_checkpoint: the fusion MLP starts from random weights.",
@@ -1345,6 +1373,7 @@ if __name__ == "__main__":
         step_on_message=args.step_on_message,
         lidar_window=args.lidar_window,
         lidar_window_mode=args.lidar_window_mode,
+        lidar_fusion=args.lidar_fusion,
         bag_eval=args.bag_eval,
         relief_weight=args.relief_weight,
         relief_threshold=args.relief_threshold,

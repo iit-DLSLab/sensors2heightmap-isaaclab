@@ -16,6 +16,7 @@ L2_OCCLUSION_MASK = str(Path(__file__).with_name("go2_l2_occlusion.npz"))
 
 SENSORS = {
     "unitree_l2_lidar_front": {
+        "model": "unitree_l2_lidar",
         "position": (0.0, 0.0, 0.0),
         "rotation": torch.arange(4),  # placeholder, replace with actual quaternion
         "meshes": LEG_MESHES,  # the trunk would stop the rays, see TRUNK_MESH
@@ -23,6 +24,7 @@ SENSORS = {
         "optical_center": (0.300, 0.0, -0.04), # placeholder, replace with actual optical center
     },
     "unitree_l2_lidar_rear": {
+        "model": "unitree_l2_lidar",
         "position": (0.0, 0.0, 0.0),
         "rotation": torch.arange(4),  # placeholder, replace with actual quaternion
         "meshes": LEG_MESHES,  # the trunk would stop the rays, see TRUNK_MESH

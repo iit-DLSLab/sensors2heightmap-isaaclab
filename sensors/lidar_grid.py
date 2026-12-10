@@ -39,6 +39,16 @@ def rotation_matrix(quat_xyzw, device: str | torch.device | None = None) -> Tens
     )
 
 
+def small_rotations(num: int, max_angle: float, device) -> torch.Tensor:
+    rotation_vector = (2.0 * torch.rand(num, 3, device=device) - 1.0) * max_angle
+    angle = rotation_vector.norm(dim=-1, keepdim=True).unsqueeze(-1)
+    k = torch.zeros(num, 3, 3, device=device)
+    axis = rotation_vector / rotation_vector.norm(dim=-1, keepdim=True).clamp(min=1e-9)
+    k[:, 0, 1], k[:, 0, 2], k[:, 1, 2] = -axis[:, 2], axis[:, 1], -axis[:, 0]
+    k = k - k.transpose(1, 2)
+    return torch.eye(3, device=device) + torch.sin(angle) * k + (1.0 - torch.cos(angle)) * k @ k
+
+
 def yaw_frame(projected_gravity: Tensor) -> Tensor:
     """Axes of the yaw-aligned frame in the base frame, as columns."""
     up = -projected_gravity / projected_gravity.norm(dim=-1, keepdim=True)
@@ -162,3 +172,14 @@ def window_input(
     merged[:, 1:3] = torch.where(seen[:, None], merged[:, 1:3], 0.0)
     merged[:, age] = torch.where(seen, merged[:, age], grids[:, -1, age])
     return merged
+
+
+def sensors_input(grids: Tensor, mode: str, grid: dict) -> Tensor:
+    if mode == "stacked":
+        return grids.flatten(-4, -3)
+    if mode != "merged":
+        raise ValueError(f"Unknown fusion of the LiDARs: {mode}")
+    num, count, device = grids.shape[0], grids.shape[1], grids.device
+    still = torch.zeros(num, count, 4, device=device)
+    valid = torch.ones(num, count, dtype=torch.bool, device=device)
+    return window_input(grids, torch.zeros(num, count, device=device), valid, "aligned", grid, still)

@@ -347,16 +347,6 @@ class UnitreeL2Lidar:
         return cls._sensor_classes[backend_class](cfg)
 
 
-def _small_rotations(num: int, max_angle: float, device) -> torch.Tensor:
-    rotation_vector = (2.0 * torch.rand(num, 3, device=device) - 1.0) * max_angle
-    angle = rotation_vector.norm(dim=-1, keepdim=True).unsqueeze(-1)
-    k = torch.zeros(num, 3, 3, device=device)
-    axis = rotation_vector / rotation_vector.norm(dim=-1, keepdim=True).clamp(min=1e-9)
-    k[:, 0, 1], k[:, 0, 2], k[:, 1, 2] = -axis[:, 2], axis[:, 1], -axis[:, 0]
-    k = k - k.transpose(1, 2)
-    return torch.eye(3, device=device) + torch.sin(angle) * k + (1.0 - torch.cos(angle)) * k @ k
-
-
 class UnitreeL2LidarModel(SensorModel):
     """L2 messages as the robot gets them (latency, mount and gravity errors), put on the grid."""
 
@@ -432,9 +422,8 @@ class UnitreeL2LidarModel(SensorModel):
         self.arrival[env_ids] = math.inf
         self.end[env_ids] = -1.0
         self.last_update[env_ids] = self._sensor_time("_timestamp_last_update")[env_ids]
-        self.rotation[env_ids] = _small_rotations(num, self.mount_angle_error, device) @ self.mount_rotation
+        self.rotation[env_ids] = lidar_grid.small_rotations(num, self.mount_angle_error, device) @ self.mount_rotation
         self.position[env_ids] = self.mount_position + (2.0 * torch.rand(num, 3, device=device) - 1.0) * self.position_error
-        self.gravity_rotation[env_ids] = _small_rotations(num, self.gravity_angle_error, device)
 
     def __call__(self, dones: torch.Tensor) -> torch.Tensor:
         dones = dones.bool()

@@ -24,6 +24,7 @@ from isaaclab_tasks.utils import get_checkpoint_path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import robots  # noqa: E402
 import sensors  # noqa: E402
+from sensors import lidar_grid  # noqa: E402
 from terrain_reconstruction_mlp import ProprioNoise  # noqa: E402
 
 HEIGHTMAP_HEIGHT_OFFSET = 0.5
@@ -163,6 +164,18 @@ class ReconstructorInputs:
                 "sensor_cfg": unwrapped.scene.sensors[sensor_name].cfg.to_dict(),  # the scan and its errors as simulated
                 **sensor_input.metadata,
             }
+        angles = {sensor_input.gravity_angle_error for sensor_input in self.sensor_inputs
+                  if hasattr(sensor_input, "gravity_rotation")}
+        if len(angles) > 1:
+            raise ValueError(f"The sensors differ in gravity_angle_error {sorted(angles)}: the robot has one IMU.")
+        self.gravity_angle_error = angles.pop() if angles else None
+        if self.gravity_angle_error is not None:
+            num, device = unwrapped.num_envs, unwrapped.device
+            self.gravity_rotation = torch.eye(3, device=device).repeat(num, 1, 1)
+            for sensor_input in self.sensor_inputs:
+                if hasattr(sensor_input, "gravity_rotation"):
+                    sensor_input.gravity_rotation = self.gravity_rotation
+            self._sample_gravity(torch.arange(num, device=device))
         kinds = {sensor_input.KIND for sensor_input in self.sensor_inputs}
         if len(kinds) != 1:
             raise ValueError(f"One kind of sensor per dataset, not {sorted(kinds)}.")
@@ -192,12 +205,19 @@ class ReconstructorInputs:
         return cls(env, _per_sensor(metadata, "sensor_mount"), metadata["robot"], errors, metadata["proprio_history"],
                    proprio_noise)
 
+    def _sample_gravity(self, env_ids: torch.Tensor) -> None:
+        self.gravity_rotation[env_ids] = lidar_grid.small_rotations(
+            len(env_ids), self.gravity_angle_error, self.gravity_rotation.device
+        )
+
     @property
     def sensor_input(self) -> sensors.SensorModel:
         (sensor_input,) = self.sensor_inputs
         return sensor_input
 
     def __call__(self, dones: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.gravity_angle_error is not None and dones.any():
+            self._sample_gravity(dones.bool().nonzero().flatten())
         frames = [sensor_input(dones) for sensor_input in self.sensor_inputs]
         return (frames[0] if len(frames) == 1 else torch.stack(frames, dim=1)), self.proprio(dones)
 
