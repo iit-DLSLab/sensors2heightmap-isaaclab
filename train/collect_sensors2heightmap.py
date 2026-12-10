@@ -37,7 +37,8 @@ parser.add_argument("--num_steps", type=int, default=1200, help="Steps to record
 parser.add_argument(
     "--sensor",
     required=True,
-    help="Sensor model, a file of sensors/ (unitree_l2_lidar, realsense_d435).",
+    nargs="+",
+    help="Sensor model, a file of sensors/ (unitree_l2_lidar, unitree_l2_lidar_rear, unitree_l2_lidar_front realsense_d435). Check your robot's SENSORS dict for the available sensors.",
 )
 parser.add_argument("--robot", default="go2", help="Robot, a module of robots/: where it carries the sensor.")
 parser.add_argument(
@@ -184,9 +185,11 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
         dataset_dir = os.path.join(log_dir, "terrain_reconstruction_sequences")
     env_cfg.log_dir = log_dir
     sim_helpers.configure_heightmap_from_policy(env_cfg, resume_path)
-    sensor_mount = sim_helpers.robots.load(args_cli.robot).SENSORS[args_cli.sensor]
-    mount = (sensor_mount["position"], sensor_mount["rotation"])
-    sim_helpers.attach_sensor(args_cli.task, args_cli.sensor, mount, args_cli.robot)
+    robot_sensors = sim_helpers.robots.load(args_cli.robot).SENSORS
+    sensor_mount = {}
+    for sensor in args_cli.sensor:
+        sensor_mount[sensor] = (robot_sensors[sensor]["position"], robot_sensors[sensor]["rotation"])
+        sim_helpers.attach_sensor(args_cli.task, sensor, sensor_mount[sensor], args_cli.robot)
     sim_helpers.set_commands("forward" if args_cli.forward_commands else "default")
 
     env = gym.make(args_cli.task, cfg=env_cfg, render_mode="rgb_array" if args_cli.video else None)
@@ -211,8 +214,11 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     policy = sim_helpers.load_policy(env, agent_cfg, resume_path)
     obs = env.get_observations()
 
-    errors = sim_helpers.sensors.load(args_cli.sensor).ERRORS[args_cli.sensor_errors]
-    inputs = sim_helpers.ReconstructorInputs(env, args_cli.sensor, mount, args_cli.robot, errors)
+    errors = {
+        sensor: sim_helpers.sensors.load(sim_helpers.sensor_model(args_cli.robot, sensor)).ERRORS[args_cli.sensor_errors]
+        for sensor in sensor_mount
+    }
+    inputs = sim_helpers.ReconstructorInputs(env, sensor_mount, args_cli.robot, errors)
     grid_cfg = env.unwrapped.cfg.perceptive_height_scanner
     metadata = {
         "format": "sequence",

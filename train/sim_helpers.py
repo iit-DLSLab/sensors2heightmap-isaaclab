@@ -28,7 +28,6 @@ from terrain_reconstruction_mlp import ProprioNoise  # noqa: E402
 
 HEIGHTMAP_HEIGHT_OFFSET = 0.5
 ERROR_THRESHOLDS = (0.01, 0.03, 0.05)
-SENSOR_NAME = "terrain_sensor"
 PROPRIO_HISTORY = 5
 
 
@@ -44,19 +43,24 @@ def heightmap_spec(env_cfg) -> dict:
 
 
 class _SensorMount(dict):
-    """Creates the sensor when the env adds its robot to the scene.
+    """Creates the sensors when the env adds its robot to the scene.
 
-    Newton's ray casters look for the robot's meshes when they are created, so the sensor can't be in the scene
+    Newton's ray casters look for the robot's meshes when they are created, so the sensors can't be in the scene
     cfg, which is built before the robot."""
 
-    def __init__(self, scene, sensor_cfg):
+    def __init__(self, scene, sensor_cfgs: dict):
         super().__init__(scene.articulations)
-        self.scene, self.sensor_cfg = scene, sensor_cfg
+        self.scene, self.sensor_cfgs = scene, sensor_cfgs
 
     def __setitem__(self, name, articulation):
         super().__setitem__(name, articulation)
         if name == "robot":
-            self.scene.sensors[SENSOR_NAME] = self.sensor_cfg.class_type(self.sensor_cfg)
+            for sensor_name, sensor_cfg in self.sensor_cfgs.items():
+                self.scene.sensors[sensor_name] = sensor_cfg.class_type(sensor_cfg)
+
+
+def sensor_model(robot_name: str, sensor_name: str) -> str:
+    return robots.load(robot_name).SENSORS[sensor_name].get("model", sensor_name)
 
 
 def attach_sensor(task: str, sensor_name: str, mount, robot_name: str, debug_vis: bool = False) -> None:
@@ -65,16 +69,18 @@ def attach_sensor(task: str, sensor_name: str, mount, robot_name: str, debug_vis
     spec = robot.SENSORS[sensor_name]
     # where the rays start and the directions the body stops, if the robot's sensor has them
     options = {key: spec[key] for key in ("optical_center", "occlusion_mask") if key in spec}
-    sensor_cfg = sensors.load(sensor_name).sim_cfg(robot.BASE_PRIM_PATH, *mount, spec["meshes"], **options)
+    model = sensors.load(sensor_model(robot_name, sensor_name))
+    sensor_cfg = model.sim_cfg(robot.BASE_PRIM_PATH, *mount, spec["meshes"], **options)
     sensor_cfg.debug_vis = debug_vis
     env_class = gym.spec(task).entry_point
     if isinstance(env_class, str):
         module, name = env_class.split(":")
         env_class = getattr(importlib.import_module(module), name)
     setup_scene = getattr(env_class, "_setup_scene_without_sensor", env_class._setup_scene)
+    sensor_cfgs = {**getattr(env_class, "_sensor_cfgs", {}), sensor_name: sensor_cfg}
 
     def _setup_scene(env) -> None:
-        env.scene._articulations = _SensorMount(env.scene, sensor_cfg)
+        env.scene._articulations = _SensorMount(env.scene, sensor_cfgs)
         try:
             setup_scene(env)
         except ValueError as error:
@@ -85,10 +91,14 @@ def attach_sensor(task: str, sensor_name: str, mount, robot_name: str, debug_vis
                 "basic-locomotion-isaaclab the one the robot file is for (main)?"
             ) from error
         env.scene._articulations = dict(env.scene._articulations)
-        if SENSOR_NAME not in env.scene.sensors:
-            raise RuntimeError(f"{task} has no 'robot' articulation in its scene: cannot mount {sensor_name} on it.")
+        missing = [name for name in sensor_cfgs if name not in env.scene.sensors]
+        if missing:
+            raise RuntimeError(
+                f"{task} has no 'robot' articulation in its scene: cannot mount {', '.join(missing)} on it."
+            )
 
     env_class._setup_scene_without_sensor = setup_scene
+    env_class._sensor_cfgs = sensor_cfgs
     env_class._setup_scene = _setup_scene
 
 
@@ -127,41 +137,69 @@ class ProprioHistory:
         return self.history.flatten(1)
 
 
+def _per_sensor(metadata: dict, key: str) -> dict:
+    return metadata[key] if "sensors" in metadata else {metadata["sensor_model"]: metadata[key]}
+
+
 class ReconstructorInputs:
     """Sensor input and proprioception of the reconstructor, at every step."""
 
-    def __init__(self, env: RslRlVecEnvWrapper, sensor_name: str, mount, robot_name: str, errors: dict,
+    def __init__(self, env: RslRlVecEnvWrapper, mounts: dict, robot_name: str, errors: dict,
                  history: int = PROPRIO_HISTORY, proprio_noise: bool = False):
-        sensor = sensors.load(sensor_name)
         unwrapped = env.unwrapped
-        self.sensor_input = sensor(
-            env, unwrapped.scene.sensors[SENSOR_NAME], mount, heightmap_spec(unwrapped.cfg), **errors
-        )
-        missing = set(sensors.REQUIRED_METADATA[sensor.KIND]) - set(self.sensor_input.metadata)
-        if missing:
-            raise ValueError(f"{sensor.__name__}.metadata lacks {sorted(missing)}: the robot needs them.")
+        self.sensor_inputs, per_sensor = [], {}
+        for sensor_name, mount in mounts.items():
+            sensor = sensors.load(sensor_model(robot_name, sensor_name))
+            sensor_input = sensor(
+                env, unwrapped.scene.sensors[sensor_name], mount, heightmap_spec(unwrapped.cfg), **errors[sensor_name]
+            )
+            missing = set(sensors.REQUIRED_METADATA[sensor.KIND]) - set(sensor_input.metadata)
+            if missing:
+                raise ValueError(f"{sensor.__name__}.metadata lacks {sorted(missing)}: the robot needs them.")
+            self.sensor_inputs.append(sensor_input)
+            per_sensor[sensor_name] = {
+                "sensor_mount": tuple(tuple(value) for value in mount),
+                "sensor_errors": dict(errors[sensor_name]),
+                "sensor_cfg": unwrapped.scene.sensors[sensor_name].cfg.to_dict(),  # the scan and its errors as simulated
+                **sensor_input.metadata,
+            }
+        kinds = {sensor_input.KIND for sensor_input in self.sensor_inputs}
+        if len(kinds) != 1:
+            raise ValueError(f"One kind of sensor per dataset, not {sorted(kinds)}.")
+        kind = kinds.pop()
         self.proprio = ProprioHistory(env, history, proprio_noise)
-        self.metadata = {
-            "sensor": sensor.KIND,
-            "sensor_model": sensor_name,
-            "robot": robot_name,
-            "sensor_mount": tuple(tuple(value) for value in mount),
-            "sensor_errors": dict(errors),
-            "sensor_cfg": unwrapped.scene.sensors[SENSOR_NAME].cfg.to_dict(),  # the scan and its errors as simulated
-            **self.sensor_input.metadata,
-            **self.proprio.metadata,
-        }
+        if len(per_sensor) == 1:
+            ((sensor_name, sensor_metadata),) = per_sensor.items()
+            sensor_metadata = {"sensor_model": sensor_name, **sensor_metadata}
+        else:
+            shared = sensors.REQUIRED_METADATA[kind]
+            first = next(iter(per_sensor.values()))
+            for key in shared:
+                if any(values[key] != first[key] for values in per_sensor.values()):
+                    raise ValueError(f"The sensors differ in {key}: their inputs can't be stacked.")
+            sensor_metadata = {"sensors": list(per_sensor), **{key: first[key] for key in shared}}
+            for key in first.keys() - set(shared):
+                sensor_metadata[key] = {name: values[key] for name, values in per_sensor.items()}
+        self.metadata = {"sensor": kind, "robot": robot_name, **sensor_metadata, **self.proprio.metadata}
 
     @classmethod
     def from_metadata(cls, env: RslRlVecEnvWrapper, metadata: dict, proprio_noise: bool = False) -> ReconstructorInputs:
         """Inputs as in the reconstructor's training data, without the errors the sensor model no longer has."""
-        accepted = inspect.signature(sensors.load(metadata["sensor_model"]).__init__).parameters
-        errors = {key: value for key, value in metadata["sensor_errors"].items() if key in accepted}
-        return cls(env, metadata["sensor_model"], metadata["sensor_mount"], metadata["robot"],
-                   errors, metadata["proprio_history"], proprio_noise)
+        errors = {}
+        for sensor_name, sensor_errors in _per_sensor(metadata, "sensor_errors").items():
+            accepted = inspect.signature(sensors.load(sensor_model(metadata["robot"], sensor_name)).__init__).parameters
+            errors[sensor_name] = {key: value for key, value in sensor_errors.items() if key in accepted}
+        return cls(env, _per_sensor(metadata, "sensor_mount"), metadata["robot"], errors, metadata["proprio_history"],
+                   proprio_noise)
+
+    @property
+    def sensor_input(self) -> sensors.SensorModel:
+        (sensor_input,) = self.sensor_inputs
+        return sensor_input
 
     def __call__(self, dones: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        return self.sensor_input(dones), self.proprio(dones)
+        frames = [sensor_input(dones) for sensor_input in self.sensor_inputs]
+        return (frames[0] if len(frames) == 1 else torch.stack(frames, dim=1)), self.proprio(dones)
 
 
 def _forward_commands(env, env_ids: torch.Tensor | None = None) -> None:
@@ -194,7 +232,8 @@ def set_commands(mode: str) -> None:
 
 def configure_from_checkpoint(task: str, metadata: dict, commands: str | None = None, debug_vis: bool = False) -> None:
     """Sensor and commands as in the reconstructor's training data."""
-    attach_sensor(task, metadata["sensor_model"], metadata["sensor_mount"], metadata["robot"], debug_vis)
+    for sensor_name, mount in _per_sensor(metadata, "sensor_mount").items():
+        attach_sensor(task, sensor_name, mount, metadata["robot"], debug_vis)
     set_commands(commands or ("forward" if metadata.get("commands") == "forward" else "default"))
 
 

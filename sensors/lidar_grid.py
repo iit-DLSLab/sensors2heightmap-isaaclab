@@ -44,7 +44,7 @@ def yaw_frame(projected_gravity: Tensor) -> Tensor:
     up = -projected_gravity / projected_gravity.norm(dim=-1, keepdim=True)
     forward = torch.zeros_like(up)
     forward[:, 0] = 1.0
-    forward = forward - up[:, :1] * up
+    forward = forward - (up[:, :1] * up)
     forward = forward / forward.norm(dim=-1, keepdim=True)
     return torch.stack((forward, torch.cross(up, forward, dim=-1), up), dim=2)
 
@@ -65,7 +65,8 @@ def lidar_grid(
     resolution, (x_min, _), (y_min, _) = grid["resolution"], grid["x_range"], grid["y_range"]
     valid = torch.isfinite(points).all(dim=-1)
     points = torch.where(valid.unsqueeze(-1), points, 0.0)
-    points_base = points @ rotation.transpose(-1, -2) + position.view(-1, 1, 3)
+    # base points homogenously transformed to yaw-aligned frame, in the base frame: R(yaw) (R(base) points + position)
+    points_base = points @ rotation.transpose(-1, -2) + position.view(-1, 1, 3) 
     points_yaw = points_base @ yaw_frame(projected_gravity)
 
     height = (-points_yaw[..., 2] - HEIGHT_OFFSET).clip(-1.0, 1.0)
