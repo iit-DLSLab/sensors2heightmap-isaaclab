@@ -21,9 +21,9 @@ training, tests and deploy work with any model: `--sensor <file name>`.
    | `__call__(dones)` | the reconstructor's input at every control step, `(num_envs, C, H, W)` |
    | `metadata` | lidar: `lidar_grid`, `lidar_message_period`; depth: `depth_image_size`, `depth_max_range` |
 
-2. Mount it on the robot: `SENSORS["<name>"]` in `robots/<robot>.py` (position, rotation, meshes it sees; see
-   `robots/README.md`).
-3. Use it: `python train/collect_sensors2heightmap.py ... --sensor <name>`.
+2. Mount it on the robot: an entry of `SENSORS` in `robots/<robot>.py` with `"model": "<name>"` (position, rotation,
+   meshes it sees; see `robots/README.md`).
+3. Use it: `python train/collect_sensors2heightmap.py ... --sensor <sensor of the robot>`.
 
 On the robot, `deploy/` rebuilds the same input from `metadata`: LiDAR points (sensor frame) on the same grid, or the
 depth stream decimated to `depth_image_size`.
@@ -38,6 +38,17 @@ from .realsense_d435 import RealSenseD435Cfg, RealSenseD435Model
 
 class RealSenseD457Model(RealSenseD435Model):
     CAMERA = RealSenseD435Cfg(focal_length=54.39, baseline=0.0952, min_depth=0.25)
+```
+
+An L2 with other parameters: `PATTERN` overrides fields of `UnitreeL2PatternCfg`. `calibration/fit_sensor.py` writes
+these from rosbags (`robots/README.md`).
+
+```python
+from sensors.unitree_l2_lidar import UnitreeL2LidarModel
+
+
+class UnitreeL2A2Model(UnitreeL2LidarModel):
+    PATTERN = {"min_range": 0.25, "dropout_probability": 0.004}
 ```
 
 A new sensor:

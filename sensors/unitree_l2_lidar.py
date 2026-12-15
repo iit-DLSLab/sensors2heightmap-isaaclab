@@ -351,6 +351,17 @@ class UnitreeL2LidarModel(SensorModel):
     """L2 messages as the robot gets them (latency, mount and gravity errors), put on the grid."""
 
     KIND = "lidar"
+    PATTERN: dict = {}
+
+    @classmethod
+    def pattern(cls) -> UnitreeL2PatternCfg:
+        return UnitreeL2PatternCfg(**cls.PATTERN)
+
+    @classmethod
+    def optical_center(cls, position, rotation) -> tuple[float, float, float]:
+        frame = lidar_grid.rotation_matrix(rotation).double()
+        start = torch.tensor(position, dtype=torch.float64) + frame[:, 2] * cls.pattern().optical_center_height
+        return tuple(float(v) for v in start)
 
     @classmethod
     def sim_cfg(cls, prim_path: str, position, rotation, meshes: Sequence[str | dict],
@@ -359,12 +370,12 @@ class UnitreeL2LidarModel(SensorModel):
         the rays start (m, base frame), by default optical_center_height along the cloud's z from its origin (L2
         manual). meshes: prim expressions, or dicts of CroppedRaycastTargetCfg fields (prim_expr, x_max).
         occlusion_mask: .npz of the directions the robot's body stops (UnitreeL2PatternCfg.occlusion_mask)."""
-        pattern_cfg = UnitreeL2PatternCfg()
+        pattern_cfg = cls.pattern()
         pattern_cfg.occlusion_mask = occlusion_mask
         frame = lidar_grid.rotation_matrix(rotation).double()
         origin = torch.tensor(position, dtype=torch.float64)
-        start = (origin + frame[:, 2] * pattern_cfg.optical_center_height if optical_center is None
-                 else torch.tensor(optical_center, dtype=torch.float64))
+        start = torch.tensor(cls.optical_center(position, rotation) if optical_center is None else optical_center,
+                             dtype=torch.float64)
         pattern_cfg.optical_center = tuple(float(v) for v in frame.T @ (start - origin))
         optical_center = tuple(float(v) for v in start)
         return MultiMeshRayCasterCfg(

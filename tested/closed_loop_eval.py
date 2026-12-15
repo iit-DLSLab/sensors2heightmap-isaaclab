@@ -18,7 +18,19 @@ import cli_args  # isort: skip
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--terrain_model_path", type=str, required=True, help="Checkpoint of the terrain reconstructor.")
-parser.add_argument("--heightmap", choices=("true", "predicted", "flat", "zeros"), required=True, help="Map the policy gets.")
+parser.add_argument(
+    "--heightmap",
+    choices=("true", "predicted", "flat", "zeros", "true_low", "true_blur", "true_delay", "true_degraded"),
+    required=True,
+    help="Map the policy gets. true_low/blur/delay: the true map with one error of the real reconstructor "
+    "(relief scaled by --low_scale, edges smoothed over the neighbouring cells, --delay_steps old); true_degraded: all three.",
+)
+parser.add_argument("--low_scale", type=float, default=0.9, help="true_low: relief kept around the map's median.")
+parser.add_argument("--delay_steps", type=int, default=5, help="true_delay: control steps the map lags behind.")
+parser.add_argument(
+    "--foot_trace", type=str, default=None, help="Save joint positions, gravity and foot forces of the first robots here."
+)
+parser.add_argument("--foot_trace_envs", type=int, default=64, help="Robots in --foot_trace.")
 parser.add_argument("--task", type=str, default="Locomotion-Go2-Rough-Vision", help="Isaac Lab task to run.")
 parser.add_argument("--num_envs", type=int, default=256, help="Number of simulated environments.")
 parser.add_argument("--num_steps", type=int, default=3000, help="Control steps to run (50 per second), random commands.")
@@ -59,6 +71,10 @@ from isaaclab_tasks.utils.hydra import hydra_task_config
 import sim_helpers
 from terrain_reconstruction_mlp import build_terrain_reconstructor
 
+import robots
+from sensors import lidar_grid
+from sensors.odometry import Odometry
+
 SCENARIO = (
     ("stand", 3.0, 0.0),
     ("slow 0.2", 10.0, 0.2),
@@ -70,6 +86,34 @@ SCENARIO = (
     ("backward -0.5", 8.0, -0.5),
     ("stand after backward", 5.0, 0.0),
 )
+
+
+class MapDegradation:
+    """The true map with the errors the real reconstructor makes on obstacles: lower relief, soft edges, a lag."""
+
+    def __init__(self, mode: str, num_envs: int, rows: int, cols: int, device, low_scale: float, delay_steps: int):
+        self.low = mode in ("true_low", "true_degraded")
+        self.blur = mode in ("true_blur", "true_degraded")
+        self.delay = delay_steps if mode in ("true_delay", "true_degraded") else 0
+        self.rows, self.cols, self.low_scale = rows, cols, low_scale
+        kernel = torch.tensor([1.0, 2.0, 1.0], device=device)
+        self.kernel = (torch.outer(kernel, kernel) / 16.0).view(1, 1, 3, 3)  # sigma ~0.7 cell
+        self.past = torch.zeros(self.delay + 1, num_envs, rows * cols, device=device)
+
+    def __call__(self, true_map: torch.Tensor, fresh: torch.Tensor) -> torch.Tensor:
+        given = true_map
+        if self.delay:
+            self.past = torch.where(fresh.view(1, -1, 1), true_map.unsqueeze(0), self.past.roll(1, dims=0))
+            self.past[0] = true_map
+            given = self.past[-1]
+        if self.low:  # heights are distances below the base: the relief around the median shrinks
+            median = given.median(dim=1, keepdim=True).values
+            given = median + self.low_scale * (given - median)
+        if self.blur:
+            image = given.view(-1, 1, self.rows, self.cols)
+            image = torch.nn.functional.pad(image, (1, 1, 1, 1), mode="replicate")
+            given = torch.nn.functional.conv2d(image, self.kernel).reshape(given.shape)
+        return given
 
 
 @hydra_task_config(args_cli.task, args_cli.agent)
@@ -125,13 +169,35 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
           f"{sum(n for _, n, _ in phases)} steps in {len(phases)} phase(s)")
 
     keys = ("falls", "timeouts", "lin_vel_error", "yaw_rate_error", "thigh_collisions", "foot_stumbles", "reward",
-            "map_error")
+            "map_error", "relief_steps", "relief_stumbles", "relief_map_error")
     totals = [dict.fromkeys(keys, 0.0) for _ in phases]
     flat_map = torch.full((num_envs, rows * cols), mean, device=device)
     fresh = torch.ones(num_envs, dtype=torch.bool, device=device)
     hidden_state = torch.zeros(1, num_envs, model.memory.hidden_size, device=device)
     predicted_map = flat_map.clone()
     on_message = checkpoint.get("step_on_message", False)  # else the reconstructor steps at every control step
+    window = checkpoint.get("lidar_window") or {"messages": 1}
+    messages, window_mode = window["messages"], window.get("mode", "aligned")
+    if messages > 1:
+        if not on_message:
+            raise ValueError("A window of LiDAR messages needs step_on_message.")
+        history, grid, model_dt = model_metadata["proprio_history"], model_metadata["lidar_grid"], model_metadata["step_dt"]
+        grids = None
+        message_step = torch.zeros(num_envs, messages, device=device)
+        poses = torch.zeros(num_envs, messages, 4, device=device)
+        valid = torch.zeros(num_envs, messages, dtype=torch.bool, device=device)
+        odometry_state = Odometry(num_envs, torch.as_tensor(model_metadata["proprio_default_joint_pos"]).float(),
+                                  robots.load(model_metadata["robot"]).LEG_KINEMATICS, model_dt, device)
+    clock = 0
+    degradation = MapDegradation(args_cli.heightmap, num_envs, rows, cols, device, args_cli.low_scale, args_cli.delay_steps)
+    # cells around the feet (|x|, |y| <= 0.3 m on the 10 cm map): a step with an obstacle there has relief
+    centre = torch.zeros(rows, cols, dtype=torch.bool, device=device)
+    centre[rows // 2 - 3:rows // 2 + 4, cols // 2 - 3:cols // 2 + 4] = True
+    centre = centre.flatten()
+    foot_trace = None
+    if args_cli.foot_trace:
+        foot_trace = {key: [] for key in ("joint_pos", "gravity", "foot_force_z", "foot_force_xy", "relief", "dones")}
+        traced = slice(0, min(args_cli.foot_trace_envs, num_envs))
     trace = None
     if args_cli.trace:
         trace = {key: [] for key in ("ground_error", "abs_ground_error", "base_height", "forward_velocity", "ready", "dones")}
@@ -145,6 +211,20 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
                     unwrapped._commands[:, 1:3] = 0.0
                 true_map = sim_helpers.true_heightmap(env)
                 frame, proprio = inputs(fresh)
+                if messages > 1:
+                    if grids is None:
+                        grids = torch.zeros(num_envs, messages, *frame.shape[1:], device=device)
+                    valid[fresh] = False
+                    pose = odometry_state.step(proprio.view(num_envs, history, -1)[:, -1], fresh)
+                    ids = inputs.sensor_input.new_message.nonzero().flatten()
+                    shifted = lambda buffer, new: torch.cat((buffer[ids, 1:], new[:, None]), dim=1)  # noqa: E731
+                    grids[ids] = shifted(grids, frame[ids].float())
+                    message_step[ids] = shifted(message_step, torch.full((len(ids),), float(clock), device=device))
+                    valid[ids] = shifted(valid, torch.ones(len(ids), dtype=torch.bool, device=device))
+                    poses[ids] = shifted(poses, pose[ids])
+                    frame = lidar_grid.window_input(grids, (clock - message_step) * model_dt, valid, window_mode, grid,
+                                                    poses if window_mode == "aligned" else None)
+                clock += 1
                 prediction = model(depth_data=frame[:, None], robot_info=proprio[:, None], hidden_state=hidden_state)
                 # between messages the memory and the map stay as they are
                 stepping = (inputs.sensor_input.new_message if on_message else torch.ones_like(fresh)) & ~fresh
@@ -165,8 +245,13 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
                     trace["base_height"].append(base_height.cpu())
                     trace["forward_velocity"].append(sim_helpers.as_torch(unwrapped._robot.data.root_lin_vel_b)[:, 0].cpu())
                     trace["ready"].append(ready.cpu())
+                relief = (true_map[:, centre].max(dim=1).values - true_map[:, centre].min(dim=1).values) > 0.05
+                total["relief_steps"] += relief.sum().item()
+                total["relief_map_error"] += cell_error.mean(dim=(1, 2))[relief].sum().item()
                 if args_cli.heightmap == "predicted":
                     given_map = predicted_map
+                elif args_cli.heightmap.startswith("true_"):
+                    given_map = degradation(true_map, fresh)
                 elif args_cli.heightmap == "flat":
                     given_map = flat_map
                 elif args_cli.heightmap == "zeros":
@@ -199,7 +284,17 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
                 thighs = forces[:, unwrapped._thigh_contact_sensor_ids]
                 total["thigh_collisions"] += (thighs.norm(dim=-1) > 1.0).any(dim=1).sum().item()
                 feet = forces[:, unwrapped._feet_contact_sensor_ids]
-                total["foot_stumbles"] += (feet[..., :2].norm(dim=-1) > 5.0 * feet[..., 2].abs()).any(dim=1).sum().item()
+                stumbles = (feet[..., :2].norm(dim=-1) > 5.0 * feet[..., 2].abs()).any(dim=1)
+                total["foot_stumbles"] += stumbles.sum().item()
+                total["relief_stumbles"] += (stumbles & relief).sum().item()
+                if foot_trace is not None:
+                    robot = unwrapped._robot
+                    foot_trace["joint_pos"].append(sim_helpers.as_torch(robot.data.joint_pos)[traced].half().cpu())
+                    foot_trace["gravity"].append(sim_helpers.as_torch(robot.data.projected_gravity_b)[traced].half().cpu())
+                    foot_trace["foot_force_z"].append(feet[traced, :, 2].half().cpu())
+                    foot_trace["foot_force_xy"].append(feet[traced, :, :2].norm(dim=-1).half().cpu())
+                    foot_trace["relief"].append(relief[traced].cpu())
+                    foot_trace["dones"].append(dones[traced].cpu())
                 total["reward"] += rewards.sum().item()
                 if (step + 1) % 250 == 0 or step + 1 == phase_steps:
                     done_steps = (step + 1) * num_envs
@@ -211,7 +306,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     for (name, phase_steps, _), total in zip(phases, totals):
         env_steps = phase_steps * num_envs
         row = {
-            "model": model_path.stem,
+            "model": model_path.parent.name + "/" + model_path.stem,
             "heightmap": args_cli.heightmap,
             "observation_noise": args_cli.observation_noise,
             "seed": agent_cfg.seed,
@@ -224,6 +319,9 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
             "yaw_rate_error_rad_s": total["yaw_rate_error"] / env_steps,
             "thigh_collision_steps_pct": 100 * total["thigh_collisions"] / env_steps,
             "foot_stumble_steps_pct": 100 * total["foot_stumbles"] / env_steps,
+            "relief_steps_pct": 100 * total["relief_steps"] / env_steps,
+            "relief_foot_stumble_steps_pct": 100 * total["relief_stumbles"] / max(total["relief_steps"], 1),
+            "relief_map_mae_mm": 1000 * total["relief_map_error"] / max(total["relief_steps"], 1),
             "reward_per_step": total["reward"] / env_steps,
             "map_mae_mm": 1000 * total["map_error"] / env_steps,
         }
@@ -235,6 +333,11 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
             if new_file:
                 file.write(",".join(row) + "\n")
             file.write(",".join(f"{value:.4f}" if isinstance(value, float) else str(value) for value in row.values()) + "\n")
+    if foot_trace is not None:
+        foot_trace = {key: torch.stack(values) for key, values in foot_trace.items()}
+        foot_trace.update(joint_names=list(unwrapped._robot.joint_names), step_dt=step_dt, heightmap=args_cli.heightmap,
+                          feet_ids=list(unwrapped._feet_contact_sensor_ids), seed=agent_cfg.seed)
+        torch.save(foot_trace, args_cli.foot_trace)
     if trace is not None:
         trace = {key: torch.stack(values) for key, values in trace.items()}
         trace.update(phases=[(name, phase_steps) for name, phase_steps, _ in phases], model=model_path.stem,
