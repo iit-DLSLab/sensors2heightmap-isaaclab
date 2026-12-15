@@ -9,6 +9,9 @@ terrain_reconstruction_sequences/
 deploy/ros2_ws/build/
 deploy/ros2_ws/install/
 deploy/ros2_ws/log/
+*.yaml
+*.db3
+*.pdf
 
 # local VS Code settings (paths of this machine)
 .vscode/

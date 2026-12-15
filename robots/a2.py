@@ -34,3 +34,4 @@ SENSORS = {
 
 LEG_KINEMATICS = {"hip": (0.25944, 0.075113), "thigh_offset": 0.12779, "thigh": 0.275, "calf": 0.275}
 FOOT_RADIUS = 0.032
+PROPRIO_NOISE = {"base_ang_vel": (0.05, 0.01), "projected_gravity": (0.05, 0.01), "joint_pos": (0.01, 0.01), "joint_vel": (0.1, 0.01)}

@@ -95,13 +95,14 @@ from isaaclab_rl.utils.pretrained_checkpoint import get_published_pretrained_che
 from isaaclab_rl.rsl_rl import RslRlBaseRunnerCfg, RslRlVecEnvWrapper, handle_deprecated_rsl_rl_cfg
 
 import isaaclab_tasks  # noqa: F401
-import basic_locomotion_isaaclab.tasks  # noqa: F401
 
 from isaaclab_tasks.utils import get_checkpoint_path
 from isaaclab_tasks.utils.hydra import hydra_task_config
 
 import provenance
 import sim_helpers
+
+sim_helpers.register_tasks()
 
 
 class SequenceChunkWriter:
@@ -148,7 +149,7 @@ FRAME_KEYS = {"depth": "depth_data", "lidar": "lidar_grid"}
 
 
 def _get_heightmap_targets(env: RslRlVecEnvWrapper) -> torch.Tensor:
-    pattern_cfg = env.unwrapped.cfg.perceptive_height_scanner.pattern_cfg
+    pattern_cfg = sim_helpers.heightmap_scanner_cfg(env.unwrapped.cfg).pattern_cfg
     cols, rows = (round(size / pattern_cfg.resolution) + 1 for size in pattern_cfg.size)
     return sim_helpers.true_heightmap(env).view(-1, 1, rows, cols)
 
@@ -189,8 +190,8 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     sensor_mount = {}
     for sensor in args_cli.sensor:
         sensor_mount[sensor] = (robot_sensors[sensor]["position"], robot_sensors[sensor]["rotation"])
-        sim_helpers.attach_sensor(args_cli.task, sensor, sensor_mount[sensor], args_cli.robot)
-    sim_helpers.set_commands("forward" if args_cli.forward_commands else "default")
+        sim_helpers.attach_sensor(args_cli.task, sensor, sensor_mount[sensor], args_cli.robot, env_cfg=env_cfg)
+    sim_helpers.set_commands("forward" if args_cli.forward_commands else "default", env_cfg)
 
     env = gym.make(args_cli.task, cfg=env_cfg, render_mode="rgb_array" if args_cli.video else None)
 
@@ -219,7 +220,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
         for sensor in sensor_mount
     }
     inputs = sim_helpers.ReconstructorInputs(env, sensor_mount, args_cli.robot, errors)
-    grid_cfg = env.unwrapped.cfg.perceptive_height_scanner
+    grid_cfg = sim_helpers.heightmap_scanner_cfg(env.unwrapped.cfg)
     metadata = {
         "format": "sequence",
         **inputs.metadata,

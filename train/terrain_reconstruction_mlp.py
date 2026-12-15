@@ -273,7 +273,7 @@ def build_terrain_reconstructor(model_config: dict) -> nn.Module:
 
 class ProprioNoise:
     """IMU and joint noise on a proprioception history: white noise per reading plus a bias, with the
-    task's observation_noise_std."""
+    robot's PROPRIO_NOISE."""
 
     def __init__(self, observation_noise_std: dict, num_joints: int, history: int):
         sizes = (3, 3, num_joints, num_joints)
@@ -312,16 +312,11 @@ class ProprioNoise:
 
 
 def task_proprio_noise(metadata: dict) -> ProprioNoise | None:
-    """ProprioNoise of the task the data come from (policy's env.yaml), or None."""
-    import yaml
-
-    policy = Path(str(metadata.get("checkpoint_path", "")))
-    env_yaml = (policy.parent.parent if policy.parent.name == "exported" else policy.parent) / "params" / "env.yaml"
-    if not env_yaml.is_file():
+    """ProprioNoise of the robot the data come from (PROPRIO_NOISE of its robot file), or None."""
+    noise_std = getattr(robots.load(metadata["robot"]), "PROPRIO_NOISE", None)
+    if noise_std is None:
         return None
-    with open(env_yaml) as file:
-        observation_noise_std = yaml.unsafe_load(file)["observation_noise_std"]
-    return ProprioNoise(observation_noise_std, len(metadata["proprio_joint_names"]), metadata["proprio_history"])
+    return ProprioNoise(noise_std, len(metadata["proprio_joint_names"]), metadata["proprio_history"])
 
 
 def relief_weights(target_m: Tensor, relief_weight: float, threshold: float = 0.04) -> Tensor | None:
@@ -813,7 +808,7 @@ def run_terrain_reconstruction(
 
     noise = task_proprio_noise(dataset.metadata)
     if proprio_noise and noise is None:
-        raise FileNotFoundError("--proprio_noise needs the policy's params/env.yaml (checkpoint_path of the data).")
+        raise ValueError(f"--proprio_noise needs PROPRIO_NOISE in robots/{dataset.metadata['robot']}.py.")
     train_noise = noise if proprio_noise else None
     if train_noise is not None and lidar_window > 1 and lidar_window_mode == "aligned":
         dataset.proprio_noise, train_noise = noise, None  # the odometry works on the noisy readings
@@ -1279,7 +1274,7 @@ def _parse_args() -> argparse.Namespace:
         "--proprio_noise",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Noisy proprioception in training, as the robot's readings (the task's observation_noise_std).",
+        help="Noisy proprioception in training, as the robot's readings (PROPRIO_NOISE of the robot file).",
     )
     parser.add_argument(
         "--step_on_message",

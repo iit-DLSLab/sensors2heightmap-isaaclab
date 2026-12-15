@@ -66,11 +66,12 @@ from isaaclab_rl.rsl_rl import RslRlBaseRunnerCfg, RslRlVecEnvWrapper, handle_de
 from isaaclab_visualizers.kit import KitVisualizerCfg
 
 import isaaclab_tasks  # noqa: F401
-import basic_locomotion_isaaclab.tasks  # noqa: F401
 from isaaclab_tasks.utils.hydra import hydra_task_config
 
 import sim_helpers
 from terrain_reconstruction_mlp import build_terrain_reconstructor
+
+sim_helpers.register_tasks()
 
 COMMAND_LIMITS = (1.2, 0.4, 0.5)
 
@@ -89,12 +90,13 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     env_cfg.sim.device = args_cli.device if args_cli.device is not None else env_cfg.sim.device
     env_cfg.episode_length_s = 50_000
     if args_cli.no_observation_noise:
-        env_cfg.observation_noise_model = None
+        sim_helpers.disable_observation_noise(env_cfg)
     sim_helpers.hide_task_markers(env_cfg)
     if checkpoint is not None:
-        sim_helpers.configure_from_checkpoint(args_cli.task, model_metadata, "external", args_cli.show_depth_rays)
+        sim_helpers.configure_from_checkpoint(args_cli.task, model_metadata, "external", args_cli.show_depth_rays,
+                                              env_cfg)
     else:
-        sim_helpers.set_commands("external")
+        sim_helpers.set_commands("external", env_cfg)
     env_cfg.sim.visualizer_cfgs = [
         KitVisualizerCfg(eye=(-1.6, -1.2, 1.0), lookat=(0.6, 0.0, 0.0), origin_type="asset", origin_track_path="robot")
     ]
@@ -154,7 +156,8 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     while simulation_app.is_running():
         start_time = time.time()
         with torch.inference_mode():
-            unwrapped._commands[:, :3] = torch.maximum(torch.minimum(keyboard.advance().to(device), limits), -limits)
+            command = torch.maximum(torch.minimum(keyboard.advance().to(device), limits), -limits)
+            sim_helpers.commands(env)[:, :3] = command
             if model is not None:
                 frame, proprio = inputs(torch.tensor([fresh], device=device))
                 if fresh:

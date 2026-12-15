@@ -47,3 +47,5 @@ FOOT_RADIUS = 0.022  # m, the foot sphere: the ground is this far below the foot
 
 # order of the joints in /blind_state_legged
 MESSAGE_JOINT_NAMES = [f"{leg}_{joint}_joint" for leg in ("FL", "FR", "RL", "RR") for joint in ("hip", "thigh", "calf")]
+
+PROPRIO_NOISE = {"base_ang_vel": (0.05, 0.01), "projected_gravity": (0.05, 0.01), "joint_pos": (0.01, 0.01), "joint_vel": (0.1, 0.01)}

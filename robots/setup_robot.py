@@ -463,6 +463,9 @@ SENSORS = {{
 {legs_text}
 # the joints in the order of the robot's /blind_state_legged messages ({joints_source})
 MESSAGE_JOINT_NAMES = {_list(joints)}
+
+# (noise std, bias std) of the IMU and joint readings  # CHECK: the Go2's
+PROPRIO_NOISE = {importlib.import_module("robots.go2").PROPRIO_NOISE}
 ''')
 
 

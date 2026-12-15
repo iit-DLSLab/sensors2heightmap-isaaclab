@@ -65,7 +65,6 @@ from isaaclab.envs import DirectMARLEnv, DirectMARLEnvCfg, DirectRLEnvCfg, Manag
 from isaaclab_rl.rsl_rl import RslRlBaseRunnerCfg, RslRlVecEnvWrapper, handle_deprecated_rsl_rl_cfg
 
 import isaaclab_tasks  # noqa: F401
-import basic_locomotion_isaaclab.tasks  # noqa: F401
 from isaaclab_tasks.utils.hydra import hydra_task_config
 
 import sim_helpers
@@ -74,6 +73,8 @@ from terrain_reconstruction_mlp import build_terrain_reconstructor
 import robots
 from sensors import lidar_grid
 from sensors.odometry import Odometry
+
+sim_helpers.register_tasks()
 
 SCENARIO = (
     ("stand", 3.0, 0.0),
@@ -127,9 +128,10 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     env_cfg.scene.num_envs = args_cli.num_envs
     env_cfg.seed = agent_cfg.seed
     env_cfg.sim.device = args_cli.device if args_cli.device is not None else env_cfg.sim.device
-    sim_helpers.configure_from_checkpoint(args_cli.task, model_metadata, "external" if args_cli.scenario else None)
+    sim_helpers.configure_from_checkpoint(args_cli.task, model_metadata, "external" if args_cli.scenario else None,
+                                          env_cfg=env_cfg)
     if args_cli.observation_noise == "off":
-        env_cfg.observation_noise_model = None
+        sim_helpers.disable_observation_noise(env_cfg)
     sim_helpers.hide_task_markers(env_cfg)
     if args_cli.scenario:
         env_cfg.episode_length_s = sum(duration for _, duration, _ in SCENARIO) + 10.0
@@ -153,6 +155,8 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
         env, model_metadata, proprio_noise=args_cli.observation_noise == "robot"
     )
     unwrapped = env.unwrapped
+    robot = unwrapped.scene["robot"]
+    contacts, feet_ids, thigh_ids = sim_helpers.contact_sensor(env)
     num_envs = unwrapped.num_envs
     step_dt = float(unwrapped.step_dt)
     if args_cli.scenario:
@@ -201,14 +205,13 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     trace = None
     if args_cli.trace:
         trace = {key: [] for key in ("ground_error", "abs_ground_error", "base_height", "forward_velocity", "ready", "dones")}
-        pose_scanner = unwrapped._pose_height_scanner
     with torch.inference_mode():
         for phase, (name, phase_steps, speed) in enumerate(phases):
             total = totals[phase]
             for step in range(phase_steps):
                 if speed is not None:
-                    unwrapped._commands[:, 0] = speed
-                    unwrapped._commands[:, 1:3] = 0.0
+                    sim_helpers.commands(env)[:, 0] = speed
+                    sim_helpers.commands(env)[:, 1:3] = 0.0
                 true_map = sim_helpers.true_heightmap(env)
                 frame, proprio = inputs(fresh)
                 if messages > 1:
@@ -240,10 +243,8 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
                     ground_error = (true_map - predicted_map).view(num_envs, rows, cols)
                     trace["ground_error"].append(ground_error.mean(dim=1).half().cpu())
                     trace["abs_ground_error"].append(cell_error.mean(dim=1).half().cpu())
-                    base_height = (sim_helpers.as_torch(pose_scanner.data.pos_w)[:, 2]
-                                   - sim_helpers.as_torch(pose_scanner.data.ray_hits_w)[..., 2].mean(dim=1))
-                    trace["base_height"].append(base_height.cpu())
-                    trace["forward_velocity"].append(sim_helpers.as_torch(unwrapped._robot.data.root_lin_vel_b)[:, 0].cpu())
+                    trace["base_height"].append(sim_helpers.base_height(env).cpu())
+                    trace["forward_velocity"].append(sim_helpers.as_torch(robot.data.root_lin_vel_b)[:, 0].cpu())
                     trace["ready"].append(ready.cpu())
                 relief = (true_map[:, centre].max(dim=1).values - true_map[:, centre].min(dim=1).values) > 0.05
                 total["relief_steps"] += relief.sum().item()
@@ -275,20 +276,19 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
                 time_outs = extras.get("time_outs", torch.zeros_like(dones)).bool()
                 total["falls"] += (dones & ~time_outs).sum().item()
                 total["timeouts"] += (dones & time_outs).sum().item()
-                commands = unwrapped._commands
-                lin_vel = sim_helpers.as_torch(unwrapped._robot.data.root_lin_vel_b)
-                ang_vel = sim_helpers.as_torch(unwrapped._robot.data.root_ang_vel_b)
+                commands = sim_helpers.commands(env)
+                lin_vel = sim_helpers.as_torch(robot.data.root_lin_vel_b)
+                ang_vel = sim_helpers.as_torch(robot.data.root_ang_vel_b)
                 total["lin_vel_error"] += (commands[:, :2] - lin_vel[:, :2]).norm(dim=1).sum().item()
                 total["yaw_rate_error"] += (commands[:, 2] - ang_vel[:, 2]).abs().sum().item()
-                forces = sim_helpers.as_torch(unwrapped._contact_sensor.data.net_forces_w)
-                thighs = forces[:, unwrapped._thigh_contact_sensor_ids]
+                forces = sim_helpers.as_torch(contacts.data.net_forces_w)
+                thighs = forces[:, thigh_ids]
                 total["thigh_collisions"] += (thighs.norm(dim=-1) > 1.0).any(dim=1).sum().item()
-                feet = forces[:, unwrapped._feet_contact_sensor_ids]
+                feet = forces[:, feet_ids]
                 stumbles = (feet[..., :2].norm(dim=-1) > 5.0 * feet[..., 2].abs()).any(dim=1)
                 total["foot_stumbles"] += stumbles.sum().item()
                 total["relief_stumbles"] += (stumbles & relief).sum().item()
                 if foot_trace is not None:
-                    robot = unwrapped._robot
                     foot_trace["joint_pos"].append(sim_helpers.as_torch(robot.data.joint_pos)[traced].half().cpu())
                     foot_trace["gravity"].append(sim_helpers.as_torch(robot.data.projected_gravity_b)[traced].half().cpu())
                     foot_trace["foot_force_z"].append(feet[traced, :, 2].half().cpu())
@@ -335,8 +335,8 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
             file.write(",".join(f"{value:.4f}" if isinstance(value, float) else str(value) for value in row.values()) + "\n")
     if foot_trace is not None:
         foot_trace = {key: torch.stack(values) for key, values in foot_trace.items()}
-        foot_trace.update(joint_names=list(unwrapped._robot.joint_names), step_dt=step_dt, heightmap=args_cli.heightmap,
-                          feet_ids=list(unwrapped._feet_contact_sensor_ids), seed=agent_cfg.seed)
+        foot_trace.update(joint_names=list(robot.joint_names), step_dt=step_dt, heightmap=args_cli.heightmap,
+                          feet_ids=list(feet_ids), seed=agent_cfg.seed)
         torch.save(foot_trace, args_cli.foot_trace)
     if trace is not None:
         trace = {key: torch.stack(values) for key, values in trace.items()}

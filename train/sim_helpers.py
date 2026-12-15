@@ -16,6 +16,7 @@ import yaml
 from rsl_rl.runners import DistillationRunner, OnPolicyRunner
 
 import isaaclab.sim as sim_utils
+from isaaclab.envs import ManagerBasedRLEnvCfg
 from isaaclab.markers import VisualizationMarkers, VisualizationMarkersCfg
 from isaaclab.utils.assets import retrieve_file_path
 from isaaclab_rl.rsl_rl import RslRlVecEnvWrapper
@@ -30,15 +31,39 @@ from terrain_reconstruction_mlp import ProprioNoise  # noqa: E402
 HEIGHTMAP_HEIGHT_OFFSET = 0.5
 ERROR_THRESHOLDS = (0.01, 0.03, 0.05)
 PROPRIO_HISTORY = 5
+HEIGHTMAP_SCANNERS = ("perceptive_height_scanner", "height_scanner")
+CONTACT_SENSORS = ("contact_sensor", "contact_forces")
+LEGS = ("FL", "FR", "RL", "RR")
 
 
 def as_torch(value) -> torch.Tensor:
     return value.torch if hasattr(value, "torch") else value
 
 
+def register_tasks() -> None:
+    try:
+        import basic_locomotion_isaaclab.tasks  # noqa: F401
+    except ModuleNotFoundError as error:
+        if error.name != "basic_locomotion_isaaclab":
+            raise
+
+
+def heightmap_scanner_cfg(env_cfg):
+    scanner = getattr(env_cfg, "perceptive_height_scanner", None)
+    return env_cfg.scene.height_scanner if scanner is None else scanner
+
+
+def _scene_sensor(env, names: tuple[str, ...]):
+    scene_sensors = env.unwrapped.scene.sensors
+    name = next((name for name in names if name in scene_sensors), None)
+    if name is None:
+        raise KeyError(f"The scene has none of the sensors {names}: {sorted(scene_sensors)}")
+    return scene_sensors[name]
+
+
 def heightmap_spec(env_cfg) -> dict:
     """Size, resolution and offset of the policy heightmap."""
-    scanner = env_cfg.perceptive_height_scanner
+    scanner = heightmap_scanner_cfg(env_cfg)
     return {"size": tuple(scanner.pattern_cfg.size), "resolution": scanner.pattern_cfg.resolution,
             "offset": tuple(scanner.offset.pos[:2])}
 
@@ -64,8 +89,8 @@ def sensor_model(robot_name: str, sensor_name: str) -> str:
     return robots.load(robot_name).SENSORS[sensor_name].get("model", sensor_name)
 
 
-def attach_sensor(task: str, sensor_name: str, mount, robot_name: str, debug_vis: bool = False) -> None:
-    """Mounts a sensor model on the task's robot (direct envs with a 'robot' articulation)."""
+def attach_sensor(task: str, sensor_name: str, mount, robot_name: str, debug_vis: bool = False, env_cfg=None) -> None:
+    """Mounts a sensor model on the task's robot (an articulation named 'robot')."""
     robot = robots.load(robot_name)
     spec = robot.SENSORS[sensor_name]
     # where the rays start and the directions the body stops, if the robot's sensor has them
@@ -73,6 +98,9 @@ def attach_sensor(task: str, sensor_name: str, mount, robot_name: str, debug_vis
     model = sensors.load(sensor_model(robot_name, sensor_name))
     sensor_cfg = model.sim_cfg(robot.BASE_PRIM_PATH, *mount, spec["meshes"], **options)
     sensor_cfg.debug_vis = debug_vis
+    if isinstance(env_cfg, ManagerBasedRLEnvCfg):
+        setattr(env_cfg.scene, sensor_name, sensor_cfg)
+        return
     env_class = gym.spec(task).entry_point
     if isinstance(env_class, str):
         module, name = env_class.split(":")
@@ -106,14 +134,14 @@ def attach_sensor(task: str, sensor_name: str, mount, robot_name: str, debug_vis
 class ProprioHistory:
     """Last steps of proprioception (ang vel, gravity, joint pos and vel), zeros before the episode start."""
 
-    def __init__(self, env: RslRlVecEnvWrapper, length: int = PROPRIO_HISTORY, noise: bool = False):
+    def __init__(self, env: RslRlVecEnvWrapper, length: int = PROPRIO_HISTORY, noise_std: dict | None = None):
         self.robot = env.unwrapped.scene.articulations["robot"]
         self.default_joint_pos = as_torch(self.robot.data.default_joint_pos).clone()
         frame = self.frame()
         self.history = torch.zeros(frame.shape[0], length, frame.shape[1], device=frame.device)
         self.noise_std = self.bias_std = None
-        if noise:
-            stds = ProprioNoise(env.unwrapped.cfg.observation_noise_std, self.robot.num_joints, length)
+        if noise_std is not None:
+            stds = ProprioNoise(noise_std, self.robot.num_joints, length)
             self.noise_std, self.bias_std = stds.noise_std.to(frame.device), stds.bias_std.to(frame.device)
             self.bias = torch.randn_like(frame) * self.bias_std
         self.metadata = {
@@ -180,7 +208,7 @@ class ReconstructorInputs:
         if len(kinds) != 1:
             raise ValueError(f"One kind of sensor per dataset, not {sorted(kinds)}.")
         kind = kinds.pop()
-        self.proprio = ProprioHistory(env, history, proprio_noise)
+        self.proprio = ProprioHistory(env, history, robots.load(robot_name).PROPRIO_NOISE if proprio_noise else None)
         if len(per_sensor) == 1:
             ((sensor_name, sensor_metadata),) = per_sensor.items()
             sensor_metadata = {"sensor_model": sensor_name, **sensor_metadata}
@@ -240,9 +268,16 @@ def _forward_commands(env, env_ids: torch.Tensor | None = None) -> None:
             env._commands[resample, :3] = sample(int(resample.sum()), duration * env.step_dt)
 
 
-def set_commands(mode: str) -> None:
+def set_commands(mode: str, env_cfg=None) -> None:
     """Velocity commands: 'default', 'forward', or 'external' (set by the caller)."""
     if mode == "default":
+        return
+    if isinstance(env_cfg, ManagerBasedRLEnvCfg):
+        lin_vel_x, ang_vel_z = {"forward": ((0.3, 0.8), (-0.3, 0.3)), "external": ((0.0, 0.0), (0.0, 0.0))}[mode]
+        command = env_cfg.commands.base_velocity
+        command.heading_command, command.rel_standing_envs = False, 0.0
+        command.ranges.heading, command.ranges.lin_vel_y = None, (0.0, 0.0)
+        command.ranges.lin_vel_x, command.ranges.ang_vel_z = lin_vel_x, ang_vel_z
         return
     from basic_locomotion_isaaclab.tasks import custom_events
 
@@ -250,16 +285,31 @@ def set_commands(mode: str) -> None:
     custom_events._get_new_random_commands = commands
 
 
-def configure_from_checkpoint(task: str, metadata: dict, commands: str | None = None, debug_vis: bool = False) -> None:
+def commands(env: RslRlVecEnvWrapper) -> torch.Tensor:
+    unwrapped = env.unwrapped
+    if hasattr(unwrapped, "_commands"):
+        return unwrapped._commands
+    return unwrapped.command_manager.get_term("base_velocity").vel_command_b
+
+
+def disable_observation_noise(env_cfg) -> None:
+    if isinstance(env_cfg, ManagerBasedRLEnvCfg):
+        env_cfg.observations.policy.enable_corruption = False
+    else:
+        env_cfg.observation_noise_model = None
+
+
+def configure_from_checkpoint(task: str, metadata: dict, commands: str | None = None, debug_vis: bool = False,
+                              env_cfg=None) -> None:
     """Sensor and commands as in the reconstructor's training data."""
     for sensor_name, mount in _per_sensor(metadata, "sensor_mount").items():
-        attach_sensor(task, sensor_name, mount, metadata["robot"], debug_vis)
-    set_commands(commands or ("forward" if metadata.get("commands") == "forward" else "default"))
+        attach_sensor(task, sensor_name, mount, metadata["robot"], debug_vis, env_cfg)
+    set_commands(commands or ("forward" if metadata.get("commands") == "forward" else "default"), env_cfg)
 
 
 def hide_task_markers(env_cfg) -> None:
     """Turns off the task's own debug drawings (noisy heightmap, edge zones, scanner rays)."""
-    env_cfg.perceptive_height_scanner.debug_vis = False
+    heightmap_scanner_cfg(env_cfg).debug_vis = False
     for name in ("visualize_height_map_with_noise", "visualize_feet_edge_swing_zone", "visualize_edge_map"):
         if hasattr(env_cfg, name):
             setattr(env_cfg, name, False)
@@ -267,13 +317,33 @@ def hide_task_markers(env_cfg) -> None:
 
 def true_heightmap(env: RslRlVecEnvWrapper) -> torch.Tensor:
     """Policy heightmap without noise, (num_envs, cells)."""
-    scanner = env.unwrapped._perceptive_height_scanner
+    scanner = _scene_sensor(env, HEIGHTMAP_SCANNERS)
     heights = as_torch(scanner.data.pos_w)[:, 2:3] - as_torch(scanner.data.ray_hits_w)[..., 2] - HEIGHTMAP_HEIGHT_OFFSET
     return torch.nan_to_num(heights, nan=0.0, posinf=1.0, neginf=-1.0).clip(-1.0, 1.0)
 
 
+def base_height(env: RslRlVecEnvWrapper) -> torch.Tensor:
+    scanner = _scene_sensor(env, ("pose_height_scanner", *HEIGHTMAP_SCANNERS))
+    return as_torch(scanner.data.pos_w)[:, 2] - as_torch(scanner.data.ray_hits_w)[..., 2].mean(dim=1)
+
+
+def contact_sensor(env: RslRlVecEnvWrapper) -> tuple:
+    sensor = _scene_sensor(env, CONTACT_SENSORS)
+    feet, _ = sensor.find_bodies([f"{leg}_foot" for leg in LEGS], preserve_order=True)
+    thighs, _ = sensor.find_bodies([f"{leg}_thigh" for leg in LEGS], preserve_order=True)
+    return sensor, feet, thighs
+
+
 def heightmap_slice(obs, env: RslRlVecEnvWrapper) -> slice:
     """Position of the heightmap in the policy observation."""
+    if "common" not in obs:
+        manager = env.unwrapped.observation_manager
+        names, dims = manager.active_terms["policy"], manager.group_obs_term_dim["policy"]
+        start = sum(math.prod(dim) for dim in dims[: names.index("height_scan")])
+        where = slice(start, start + math.prod(dims[names.index("height_scan")]))
+        if (obs["policy"][:, where] - true_heightmap(env)).mean(dim=1).abs().max() > 0.05:
+            raise RuntimeError("The policy's height_scan is not the heightmap of true_heightmap: cannot replace it.")
+        return where
     common_dim, cells = obs["common"].shape[1], true_heightmap(env).shape[1] #common shape:(?) - heightmap shape: (?)
     where = slice(common_dim, common_dim + cells) 
     offset = obs["policy"][:, where] - true_heightmap(env)
@@ -305,22 +375,24 @@ def configure_heightmap_from_policy(env_cfg, checkpoint: str) -> None:
         return
     with open(env_yaml) as file:
         training_env = yaml.unsafe_load(file)
-    training_scanner = training_env["perceptive_height_scanner"]
+    training_scanner = training_env.get("perceptive_height_scanner") or training_env["scene"]["height_scanner"]
     resolution_heightmap = training_scanner["pattern_cfg"]["resolution"]
     num_rows_heightmap = round(training_scanner["pattern_cfg"]["size"][0] / resolution_heightmap) + 1
     num_cols_heightmap = round(training_scanner["pattern_cfg"]["size"][1] / resolution_heightmap) + 1
 
-    pattern_cfg = env_cfg.perceptive_height_scanner.pattern_cfg
+    scanner = heightmap_scanner_cfg(env_cfg)
+    pattern_cfg = scanner.pattern_cfg
     task_cells = (round(pattern_cfg.size[0] / pattern_cfg.resolution) + 1) * (
         round(pattern_cfg.size[1] / pattern_cfg.resolution) + 1
     )
     pattern_cfg.resolution = resolution_heightmap
     pattern_cfg.size = tuple(training_scanner["pattern_cfg"]["size"])
-    env_cfg.perceptive_height_scanner.offset.pos = tuple(training_scanner["offset"]["pos"])
-    env_cfg.observation_space += num_rows_heightmap * num_cols_heightmap - task_cells
+    scanner.offset.pos = tuple(training_scanner["offset"]["pos"])
+    if hasattr(env_cfg, "observation_space"):
+        env_cfg.observation_space += num_rows_heightmap * num_cols_heightmap - task_cells
     print(
         f"[INFO] Heightmap from {env_yaml}: {num_rows_heightmap}x{num_cols_heightmap}, resolution "
-        f"{resolution_heightmap} m, offset {env_cfg.perceptive_height_scanner.offset.pos}"
+        f"{resolution_heightmap} m, offset {scanner.offset.pos}"
     )
 
 
@@ -424,7 +496,7 @@ class HeightmapSurface:
         """Draws the prediction, returns predicted minus true ground height per cell."""
         if not self.visible or self.shown_mode != self.mode:
             self.set_visibility(True)
-        scanner = env.unwrapped._perceptive_height_scanner
+        scanner = _scene_sensor(env, HEIGHTMAP_SCANNERS)
         sensor_z = as_torch(scanner.data.pos_w)[env_id, 2]
         ray_hits = as_torch(scanner.data.ray_hits_w)[env_id]
         predicted_z = sensor_z - predicted.reshape(-1) - HEIGHTMAP_HEIGHT_OFFSET

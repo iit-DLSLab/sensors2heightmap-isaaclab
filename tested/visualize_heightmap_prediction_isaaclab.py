@@ -83,11 +83,12 @@ from isaaclab.envs import DirectMARLEnv, DirectMARLEnvCfg, DirectRLEnvCfg, Manag
 from isaaclab_rl.rsl_rl import RslRlBaseRunnerCfg, RslRlVecEnvWrapper, handle_deprecated_rsl_rl_cfg
 
 import isaaclab_tasks  # noqa: F401
-import basic_locomotion_isaaclab.tasks  # noqa: F401
 from isaaclab_tasks.utils.hydra import hydra_task_config
 
 import sim_helpers
 from terrain_reconstruction_mlp import build_terrain_reconstructor, heightmap_error_summary
+
+sim_helpers.register_tasks()
 
 
 def _annotate(frame, lines: list[str]):
@@ -114,10 +115,11 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     env_cfg.scene.num_envs = args_cli.num_envs
     env_cfg.seed = agent_cfg.seed
     env_cfg.sim.device = args_cli.device if args_cli.device is not None else env_cfg.sim.device
-    sim_helpers.configure_from_checkpoint(args_cli.task, model_metadata, debug_vis=args_cli.show_depth_rays)
+    sim_helpers.configure_from_checkpoint(args_cli.task, model_metadata, debug_vis=args_cli.show_depth_rays,
+                                          env_cfg=env_cfg)
     sim_helpers.hide_task_markers(env_cfg)
     if args_cli.closed_loop:
-        env_cfg.observation_noise_model = None
+        sim_helpers.disable_observation_noise(env_cfg)
 
     video_dir = Path(args_cli.video_dir or model_path.parent / "videos")
     if args_cli.record:
